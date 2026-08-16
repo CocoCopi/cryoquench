@@ -1,0 +1,52 @@
+// mlp.cro — multi-class classification: 3 gaussian-ish clusters in 2D.
+// Shows CE loss, accuracy, and smelt/recast (save + reload) round-trip.
+adopt "../src/quench.cro"
+
+// tiny LCG so the demo is reproducible without a real RNG in Corros
+__seed = 12345
+craft rnd() {
+  __seed = (__seed * 1103515245 + 12345) % 2147483648
+  return (__seed % 1000) / 1000.0
+}
+
+craft main() {
+  // three clusters: class 0 (0.25,0.25), class 1 (0.75,0.75), class 2 (0.75,0.25)
+  forge centers = [0.25, 0.25, 0.75, 0.75, 0.75, 0.25]
+  forge xflat = []
+  forge yflat = []
+  each c in 0..3 {
+    each i in 0..30 {
+      xflat.shove(centers[c * 2] + (rnd() - 0.5) * 0.4)
+      xflat.shove(centers[c * 2 + 1] + (rnd() - 0.5) * 0.4)
+      yflat.shove(c)
+    }
+  }
+  forge X = qu_pour(xflat, 90, 2)
+  forge Y = qu_pour(yflat, 90, 1)
+
+  forge m = qu_mold([qu_dense(2, 16, 1), qu_tanh_layer(), qu_dense(16, 16, 2), qu_tanh_layer(), qu_dense(16, 3, 3)])
+  speak("mold: " + qu_report(m))
+
+  // autotune the learning rate first
+  forge best = qu_autotune(m, X, Y, [0.001, 0.005, 0.01, 0.05], "ce")
+  speak("autotune picks lr = " + str(best))
+
+  forge t0 = tick()
+  qu_quench(m, X, Y, { "epochs": 60, "lr": best, "batch": 16, "loss": "ce", "opt": "adam", "print_every": 15 })
+  forge dt = tick() - t0
+  speak("trained in " + str(dt) + "s")
+
+  // final accuracy on the training set
+  forge out = qu_spark(m, X)
+  speak("accuracy:", qu_acc(out, Y))
+
+  // smelt -> recast round-trip
+  sys_exec("mkdir", ["-p", "/tmp/qdemo_model"])
+  qu_smelt(m, "/tmp/qdemo_model")
+  forge m2 = qu_mold([qu_dense(2, 16, 0), qu_tanh_layer(), qu_dense(16, 16, 0), qu_tanh_layer(), qu_dense(16, 3, 0)])
+  qu_recast(m2, "/tmp/qdemo_model")
+  forge out2 = qu_spark(m2, X)
+  speak("after recast accuracy:", qu_acc(out2, Y))
+}
+
+main()

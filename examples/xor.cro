@@ -1,0 +1,34 @@
+// xor.cro — does CryoQuench learn XOR? (the classic non-linearity test)
+adopt "../src/quench.cro"
+
+craft main() {
+  speak("CryoQuench " + str(qu_version()) + " on " + qu_device() + " (" + str(qu_threads(0)) + " threads)")
+
+  // the XOR truth table
+  forge xflat = [0, 0, 0, 1, 1, 0, 1, 1]
+  forge yflat = [0, 1, 1, 0]
+  forge X = qu_pour(xflat, 4, 2)
+  forge Y = qu_pour(yflat, 4, 1)
+
+  // 2 -> 12 -> 12 -> 1, sigmoid head for binary classification
+  forge m = qu_mold([qu_dense(2, 12, 1), qu_tanh_layer(), qu_dense(12, 12, 2), qu_tanh_layer(), qu_dense(12, 1, 3), qu_sigmoid_layer()])
+  speak("mold: " + qu_report(m))
+
+  forge t0 = tick()
+  qu_quench(m, X, Y, { "epochs": 600, "lr": 0.1, "batch": 4, "loss": "mse", "opt": "adam", "print_every": 100 })
+  forge dt = tick() - t0
+  speak("trained in " + str(dt) + "s")
+
+  // verify: predictions should round to 0, 1, 1, 0
+  forge out = qu_spark(m, X)
+  each r in 0..4 {
+    forge p = qu_get(qu_slice(out, r, r + 1))
+    speak("XOR(" + str(xflat[r * 2]) + "," + str(xflat[r * 2 + 1]) + ") -> " + str(p) + "  (want " + str(yflat[r]) + ")")
+  }
+
+  // autotune: which lr is best for this problem?
+  forge best = qu_autotune(m, X, Y, [0.001, 0.01, 0.05, 0.1], "mse")
+  speak("autotune picks lr = " + str(best))
+}
+
+main()

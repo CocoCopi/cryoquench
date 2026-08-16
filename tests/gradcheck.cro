@@ -1,0 +1,47 @@
+// gradcheck.cro — verify the autograd engine against finite differences.
+// For every parameter element: analytic grad vs (f(x+e) - f(x-e)) / 2e.
+adopt "../src/quench.cro"
+
+craft main() {
+  qu_seed(42)
+  forge X = qu_pour([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], 4, 2)
+  forge Y = qu_pour([0.9, 0.1, 0.8, 0.2], 4, 1)
+
+  forge m = qu_mold([qu_dense(2, 3, 1), qu_tanh_layer(), qu_dense(3, 1, 2), qu_sigmoid_layer()])
+
+  qu_reg_clear()
+  each p in m["params"] { qu_reg_add(p) }
+
+  // analytic grads
+  forge out = qu_forward(m, X, 0)
+  forge loss = qu_mse(out, Y)
+  qu_backward(loss)
+
+  forge eps = 0.001
+  forge max_err = 0.0
+  forge worst = ""
+
+  each i in 0..size(m["params"]) {
+    forge p = m["params"][i]
+    forge n = __qc("q_size", [p])
+    each j in 0..n {
+      forge v = __qf(__qc("q_get_at", [p, j]))
+      // analytic grad at this element
+      forge ag = __qf(__qc("q_get_at", [__qc("q_grad", [p]), j]))
+      // finite difference
+      __qc("q_set_at", [p, j, __qfb(v + eps)])
+      forge lo = qu_get(qu_mse(qu_forward(m, X, 0), Y))
+      __qc("q_set_at", [p, j, __qfb(v - eps)])
+      forge hi = qu_get(qu_mse(qu_forward(m, X, 0), Y))
+      __qc("q_set_at", [p, j, __qfb(v)])
+      forge ng = (lo - hi) / (2.0 * eps)
+      forge err = abs(ng - ag)
+      when err > max_err { max_err = err; worst = "param " + str(i) + " elem " + str(j) + " analytic " + str(ag) + " numeric " + str(ng) } 
+    }
+  }
+  speak("max |analytic - numeric| grad error:", max_err)
+  when max_err > 0.01 { speak("WORST:", worst) }
+  when max_err <= 0.01 { speak("GRADIENT CHECK PASSED") }
+}
+
+main()

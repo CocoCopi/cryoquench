@@ -1,0 +1,34 @@
+// bench.cro — how fast is CryoQuench? Raw matmul GFLOPS + training throughput.
+adopt "../src/quench.cro"
+
+craft main() {
+  speak("CryoQuench " + str(qu_version()) + " on " + qu_device() + " (" + str(qu_threads(0)) + " threads)")
+  speak("")
+  speak("-- raw matmul (threaded C core) --")
+  each s in [64, 128, 256, 512] {
+    forge r = qu_bench(s, s, s, 5)
+    speak("  " + str(s) + "x" + str(s) + "x" + str(s) + ": " + str(r[0]) + " us/op  (" + str(r[1]) + " GFLOPS)")
+  }
+
+  speak("")
+  speak("-- MLP training throughput (784 -> 128 -> 10, CE, batch 32) --")
+  qu_seed(5)
+  forge xflat = []
+  forge yflat = []
+  each i in 0..256 {
+    each j in 0..784 { xflat.shove((i * 7919 + j * 104729) % 100 / 100.0) }
+    yflat.shove(i % 10)
+  }
+  forge X = qu_pour(xflat, 256, 784)
+  forge Y = qu_pour(yflat, 256, 1)
+  forge m = qu_mold([qu_dense(784, 128, 1), qu_relu_layer(), qu_dense(128, 10, 2)])
+  speak("mold: " + qu_report(m))
+
+  forge t0 = tick()
+  qu_quench(m, X, Y, { "epochs": 30, "lr": 0.01, "batch": 32, "loss": "ce", "opt": "adam", "print_every": 0 })
+  forge dt = tick() - t0
+  forge samples = 256.0 * 30
+  speak("  " + str(samples) + " samples in " + str(dt) + "s  = " + str(samples / dt) + " samples/s")
+}
+
+main()

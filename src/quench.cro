@@ -1,0 +1,440 @@
+// quench.cro — CryoQuench's Corros API.
+//
+// The framework frontend: every numeric operation lives in the C core
+// (core/quench_core.c, loaded via the dynamic FFI); this file is the
+// model-building and training layer, written entirely in Corros.
+//
+// Vocabulary (unique to CryoQuench):
+//   ingot   = a tensor (the raw material)
+//   pour    = create a data tensor from a list/string
+//   mold    = a model (a stack of layers)
+//   quench  = train a mold
+//   spark   = predict with a mold
+//   smelt   = save a mold to disk     recast = load a mold from disk
+//   autotune = auto-pick the learning rate
+// Ops keep readable math names (qu_add, qu_mm, qu_relu, ...).
+//
+// Errors are fatal (flaw) — fail fast, like a good library.
+
+__q = 0                         // the C core library handle (0 = not loaded)
+__q_lib_path = "core/libquench_core.so"
+__q_ready = false
+
+craft qu_ready() {
+  when __q_ready { return true }
+  // candidates, in order: cwd, ../core (running from examples/), QUENCH_ROOT,
+  // the dev-machine path, then the fuse-mount tmp fallback
+  when file_exists(__q_lib_path) { __q = load_lib(__q_lib_path) }
+  when __q == 0 && file_exists("../core/libquench_core.so") {
+    __q = load_lib("../core/libquench_core.so")
+  }
+  when __q == 0 && getenv("QUENCH_ROOT") != "" && file_exists(getenv("QUENCH_ROOT") + "/core/libquench_core.so") {
+    __q = load_lib(getenv("QUENCH_ROOT") + "/core/libquench_core.so")
+  }
+  when __q == 0 && file_exists("/sdcard/Projects/TensorFlow/core/libquench_core.so") {
+    __q = load_lib("/sdcard/Projects/TensorFlow/core/libquench_core.so")
+  }
+  when __q == 0 {
+    eprint("quench: dlopen failed — copying the core to a temp dir and retrying")
+    forge td = sys_exec("mktemp", ["-d"])
+    when td[0] != 0 { flaw("quench: mktemp failed") }
+    forge dir = td[1].shave()
+    sys_exec("cp", ["/sdcard/Projects/TensorFlow/core/libquench_core.so", dir + "/libquench_core.so"])
+    __q = load_lib(dir + "/libquench_core.so")
+  }
+  when __q == 0 { flaw("quench: could not load the C core — build it with:  cc -O3 -shared -fPIC -pthread core/quench_core.c -o core/libquench_core.so -lm") }
+  __q_ready = true
+  return true
+}
+
+// ---------------------------------------------------------------------------
+// low-level FFI helpers
+// ---------------------------------------------------------------------------
+
+craft __qc(name, args) {
+  // one lib_call, with the core guaranteed loaded
+  qu_ready()
+  return lib_call(__q, name, args)
+}
+
+craft __qfb(x) { return f32_bits(x) }
+craft __qf(i) { return f32_from_bits(i) }
+
+craft __qs_free(p) { when p != 0 { lib_call(__q, "q_free_str", [p]) } }
+craft __qstr(p) { forge s = cstr_get(p); __qs_free(p); return s }
+
+// ---------------------------------------------------------------------------
+// ingots (tensors)
+// ---------------------------------------------------------------------------
+
+// qu_ingot(n, init, seed) — init: "zeros"|"ones"|"uniform"|"normal"
+craft qu_ingot(n, init, seed) {
+  forge k = 0
+  when init == "ones" { k = 1 }
+  else when init == "uniform" { k = 2 }
+  else when init == "normal" { k = 3 }
+  return __qc("q_new", [n, k, seed])
+}
+
+craft qu_reshape(t, dims) {
+  vouch(size(dims) >= 1 && size(dims) <= 4, "qu_reshape: 1-4 dims")
+  forge d0 = 0
+  forge d1 = 0
+  forge d2 = 0
+  forge d3 = 0
+  when size(dims) >= 1 { d0 = dims[0] }
+  when size(dims) >= 2 { d1 = dims[1] }
+  when size(dims) >= 3 { d2 = dims[2] }
+  when size(dims) >= 4 { d3 = dims[3] }
+  return __qc("q_reshape", [t, size(dims), d0, d1, d2, d3, 0, 0])
+}
+
+craft qu_clone(t) { return __qc("q_clone", [t]) }
+craft qu_slice(t, r0, r1) { return __qc("q_slice", [t, r0, r1]) }
+craft qu_free(t) { __qc("q_free", [t]) }
+
+// pour: build a data ingot from a flat list (or a CSV string)
+craft qu_pour(flat, rows, cols) {
+  forge parts = []
+  each x in flat { parts.shove(str(x)) }
+  forge csv = parts.weld(",")
+  forge p = cstr_alloc(csv)
+  forge t = __qc("q_from_csv", [p, rows, cols])
+  cstr_free(p)
+  return t
+}
+craft qu_pour_csv(csv, rows, cols) {
+  forge p = cstr_alloc(csv)
+  forge t = __qc("q_from_csv", [p, rows, cols])
+  cstr_free(p)
+  return t
+}
+
+// inspect
+craft qu_shape(t) {
+  forge d = []
+  each i in 0..__qc("q_ndim", [t]) { d.shove(__qc("q_shape", [t, i])) }
+  return d
+}
+craft qu_get(t) { return __qf(__qc("q_get", [t])) }
+craft qu_show(t, label) {
+  forge s = label + " shape=" + str(qu_shape(t)) + " = " + __qstr(__qc("q_tostr", [t]))
+  speak(s)
+}
+
+// persist
+craft qu_save(t, path) {
+  forge p = cstr_alloc(path)
+  forge ok = __qc("q_save", [t, p])
+  cstr_free(p)
+  return ok
+}
+craft qu_load(path, dims) {
+  vouch(size(dims) >= 1 && size(dims) <= 4, "qu_load: 1-4 dims")
+  forge d0 = 0
+  forge d1 = 0
+  forge d2 = 0
+  forge d3 = 0
+  when size(dims) >= 1 { d0 = dims[0] }
+  when size(dims) >= 2 { d1 = dims[1] }
+  when size(dims) >= 3 { d2 = dims[2] }
+  when size(dims) >= 4 { d3 = dims[3] }
+  forge p = cstr_alloc(path)
+  forge t = __qc("q_load", [p, size(dims), d0, d1, d2, d3, 0])
+  cstr_free(p)
+  vouch(t != 0, "qu_load: could not load '" + path + "'")
+  return t
+}
+
+// ---------------------------------------------------------------------------
+// math ops (each returns a new ingot; the graph records autograd)
+// ---------------------------------------------------------------------------
+
+craft qu_add(a, b) { return __qc("q_add", [a, b]) }
+craft qu_sub(a, b) { return __qc("q_sub", [a, b]) }
+craft qu_mul(a, b) { return __qc("q_mul", [a, b]) }
+craft qu_div(a, b) { return __qc("q_div", [a, b]) }
+craft qu_scal(t, s) { return __qc("q_scal", [t, __qfb(s)]) }
+craft qu_pow(t, s) { return __qc("q_pow", [t, __qfb(s)]) }
+craft qu_mm(a, b) {
+  forge t = __qc("q_mm", [a, b])
+  vouch(t != 0, "qu_mm: matrix dims don't line up — check your layers")
+  return t
+}
+craft qu_relu(t) { return __qc("q_relu", [t]) }
+craft qu_sigmoid(t) { return __qc("q_sigmoid", [t]) }
+craft qu_tanh(t) { return __qc("q_tanh", [t]) }
+craft qu_exp(t) { return __qc("q_exp", [t]) }
+craft qu_log(t) { return __qc("q_log", [t]) }
+craft qu_sqrt(t) { return __qc("q_sqrt", [t]) }
+craft qu_abs(t) { return __qc("q_abs", [t]) }
+craft qu_neg(t) { return __qc("q_neg", [t]) }
+craft qu_sum(t, axis) { return __qc("q_sum", [t, axis]) }
+craft qu_mean(t, axis) { return __qc("q_mean", [t, axis]) }
+craft qu_softmax(t, axis) { return __qc("q_softmax", [t, axis]) }
+craft qu_transpose(t) { return __qc("q_transpose", [t]) }
+craft qu_concat(a, b, axis) { return __qc("q_concat", [a, b, axis]) }
+craft qu_dropout(t, p, seed) { return __qc("q_dropout", [t, __qfb(p), seed]) }
+craft qu_layernorm(t, eps) { return __qc("q_layernorm", [t, __qfb(eps)]) }
+craft qu_embed(idx, table) { return __qc("q_embed", [idx, table]) }
+craft qu_bias(x, b) { return __qc("q_bias", [x, b]) }
+craft qu_conv2d(x, w, stride, pad) {
+  forge t = __qc("q_conv2d", [x, w, stride, pad])
+  vouch(t != 0, "qu_conv2d: channel dims don't line up")
+  return t
+}
+craft qu_pool2d(x, kh, kw, stride) { return __qc("q_pool2d", [x, kh, kw, stride]) }
+craft qu_flatten(t) {
+  forge sh = qu_shape(t)
+  forge rest = 1
+  each i in 1..size(sh) { rest = rest * sh[i] }
+  return qu_reshape(t, [sh[0], rest])
+}
+
+// losses & metrics
+craft qu_mse(p, tg) { return __qc("q_mse", [p, tg]) }
+craft qu_ce(p, tg) { return __qc("q_ce", [p, tg]) }
+craft qu_acc(p, tg) { return __qf(__qc("q_acc", [p, tg])) }
+
+// autograd
+craft qu_backward(loss) { __qc("q_backward", [loss]) }
+craft qu_grad(t) { return __qc("q_grad", [t]) }
+craft qu_zero_grad() { __qc("q_zero_grad", []) }
+
+// parameters (registered so optimizers know what to update)
+craft qu_reg_clear() { __qc("q_reg_clear", []) }
+craft qu_reg_add(t) { __qc("q_reg_add", [t]) }
+craft qu_opt_sgd(lr, momentum) { __qc("q_sgd", [__qfb(lr), __qfb(momentum)]) }
+craft qu_opt_adam(lr, b1, b2, eps) { __qc("q_adam", [__qfb(lr), __qfb(b1), __qfb(b2), __qfb(eps)]) }
+
+// config
+craft qu_version() { return __qc("q_version", []) }
+craft qu_device() {
+  forge d = __qc("q_device", [])
+  when d == 0 { return "cpu" }
+  when d == 1 { return "cuda" }
+  return "unknown"
+}
+craft qu_threads(n) { return __qc("q_threads", [n]) }
+craft qu_seed(s) { __qc("q_seed", [s]) }
+
+// ---------------------------------------------------------------------------
+// layers (dicts of param ingots + type)
+// ---------------------------------------------------------------------------
+
+craft qu_dense(ins, outs, seed) {
+  // weights ~ N(0, sqrt(2/ins)) (He init), biases zero
+  forge scale = root(2.0 / ins)
+  forge w = qu_scal(qu_ingot(ins * outs, "normal", seed), scale)
+  return { "type": "dense", "w": qu_reshape(w, [ins, outs]), "b": qu_ingot(outs, "zeros", 0) }
+}
+
+craft qu_conv(oc, ic, kh, kw, seed) {
+  forge fan = ic * kh * kw
+  forge w = qu_scal(qu_ingot(oc * fan, "normal", seed), root(2.0 / fan))
+  return { "type": "conv", "w": qu_reshape(w, [oc, ic, kh, kw]), "b": qu_ingot(oc, "zeros", 0), "stride": 1, "pad": 0 }
+}
+
+craft qu_embed_layer(vocab, dim, seed) {
+  forge w = qu_scal(qu_ingot(vocab * dim, "normal", seed), 0.1)
+  return { "type": "embed", "w": qu_reshape(w, [vocab, dim]) }
+}
+
+craft qu_relu_layer() { return { "type": "relu" } }
+craft qu_sigmoid_layer() { return { "type": "sigmoid" } }
+craft qu_tanh_layer() { return { "type": "tanh" } }
+craft qu_softmax_layer() { return { "type": "softmax", "axis": 1 } }
+craft qu_flatten_layer() { return { "type": "flatten" } }
+craft qu_dropout_layer(p) { return { "type": "dropout", "p": p } }
+craft qu_layernorm_layer(eps) { return { "type": "layernorm", "eps": eps } }
+craft qu_pool_layer(kh, kw, stride) { return { "type": "pool", "kh": kh, "kw": kw, "stride": stride } }
+
+// forward one layer
+craft qu_layer_fwd(layer, x, step) {
+  when layer["type"] == "dense" { return qu_bias(qu_mm(x, layer["w"]), layer["b"]) }
+  else when layer["type"] == "conv" { return qu_bias(qu_conv2d(x, layer["w"], layer["stride"], layer["pad"]), layer["b"]) }
+  else when layer["type"] == "embed" { return qu_embed(x, layer["w"]) }
+  else when layer["type"] == "relu" { return qu_relu(x) }
+  else when layer["type"] == "sigmoid" { return qu_sigmoid(x) }
+  else when layer["type"] == "tanh" { return qu_tanh(x) }
+  else when layer["type"] == "softmax" { return qu_softmax(x, layer["axis"]) }
+  else when layer["type"] == "flatten" { return qu_flatten(x) }
+  else when layer["type"] == "dropout" { return qu_dropout(x, layer["p"], step) }
+  else when layer["type"] == "layernorm" { return qu_layernorm(x, layer["eps"]) }
+  else when layer["type"] == "pool" { return qu_pool2d(x, layer["kh"], layer["kw"], layer["stride"]) }
+  flaw("quench: unknown layer type '" + layer["type"] + "'")
+}
+
+craft qu_layer_params(layer, acc) {
+  when layer.holds("w") { acc.shove(layer["w"]) }
+  when layer.holds("b") { acc.shove(layer["b"]) }
+  return acc
+}
+
+// ---------------------------------------------------------------------------
+// molds (models)
+// ---------------------------------------------------------------------------
+
+craft qu_mold(layers) {
+  forge ps = []
+  each l in layers { qu_layer_params(l, ps) }
+  return { "layers": layers, "params": ps }
+}
+
+craft qu_forward(m, x, step) {
+  forge h = x
+  each l in m["layers"] { h = qu_layer_fwd(l, h, step) }
+  return h
+}
+
+// spark = predict (no graph needed, but forward builds one anyway — cheap)
+craft qu_spark(m, x) { return qu_forward(m, x, 0) }
+
+// smelt = save; recast = load
+craft qu_smelt(m, dir) {
+  each i in 0..size(m["params"]) {
+    qu_save(m["params"][i], dir + "/p" + str(i) + ".qt")
+  }
+}
+craft qu_recast(m, dir) {
+  each i in 0..size(m["params"]) {
+    forge dims = qu_shape(m["params"][i])
+    forge loaded = qu_load(dir + "/p" + str(i) + ".qt", dims)
+    // swap the handle inside the layer that owns this param
+    each l in m["layers"] {
+      when l.holds("w") && l["w"] == m["params"][i] { l["w"] = loaded }
+      when l.holds("b") && l["b"] == m["params"][i] { l["b"] = loaded }
+    }
+    m["params"][i] = loaded
+  }
+}
+
+// ---------------------------------------------------------------------------
+// quench (train)
+// ---------------------------------------------------------------------------
+
+// opts: {epochs, lr, batch, loss ("ce"|"mse"), opt ("adam"|"sgd"),
+//        momentum (sgd), b1, b2, eps, print_every, seed}
+craft qu_quench(m, X, Y, opts) {
+  forge epochs = opts.fetch("epochs", 10)
+  forge lr = opts.fetch("lr", 0.01)
+  forge batch = opts.fetch("batch", 32)
+  forge loss_kind = opts.fetch("loss", "ce")
+  forge opt_kind = opts.fetch("opt", "adam")
+  forge momentum = opts.fetch("momentum", 0.9)
+  forge b1 = opts.fetch("b1", 0.9)
+  forge b2 = opts.fetch("b2", 0.999)
+  forge eps = opts.fetch("eps", 0.00000001)
+  forge print_every = opts.fetch("print_every", 10)
+  forge rows = qu_shape(X)[0]
+  vouch(size(qu_shape(Y)) == 1 || qu_shape(Y)[0] == rows, "quench: X/Y row mismatch")
+
+  // register parameters once
+  qu_reg_clear()
+  each p in m["params"] { qu_reg_add(p) }
+  qu_seed(opts.fetch("seed", 7))
+
+  forge step = 0
+  forge loss_sum = 0.0
+  forge batches = 0
+  each epoch in 0..epochs {
+    loss_sum = 0.0
+    batches = 0
+    forge start = 0
+    whilst start < rows {
+      forge end = start + batch
+      when end > rows { end = rows }
+      forge Xb = qu_slice(X, start, end)
+      forge Yb = qu_slice(Y, start, end)
+      forge out = qu_forward(m, Xb, step)
+      forge loss = qu_mse(out, Yb)
+      when loss_kind == "ce" { loss = qu_ce(out, Yb) }
+      qu_zero_grad()
+      qu_backward(loss)
+      when opt_kind == "adam" { qu_opt_adam(lr, b1, b2, eps) }
+      else { qu_opt_sgd(lr, momentum) }
+      loss_sum = loss_sum + qu_get(loss)
+      batches = batches + 1
+      step = step + 1
+      start = end
+    }
+    forge avg = loss_sum / batches
+    when print_every > 0 && (epoch + 1) % print_every == 0 {
+      speak("epoch " + str(epoch + 1) + "/" + str(epochs) + "  loss " + str(avg))
+    }
+  }
+  return loss_sum / batches
+}
+
+// ---------------------------------------------------------------------------
+// special features (what beats TensorFlow)
+// ---------------------------------------------------------------------------
+
+// autotune: try candidate learning rates on a small batch, pick the best.
+// Uses throwaway clones so the real mold is untouched.
+craft qu_autotune(m, X, Y, lrs, loss_kind) {
+  vouch(size(lrs) > 0, "autotune: give at least one lr")
+  forge rows = qu_shape(X)[0]
+  forge n = 32
+  when n > rows { n = rows }
+  forge Xb = qu_slice(X, 0, n)
+  forge Yb = qu_slice(Y, 0, n)
+  forge best_lr = lrs[0]
+  forge best_loss = 1000000000000000000000000000000.0
+  qu_seed(1)
+  each lr in lrs {
+    // a throwaway mold with cloned params, so trials never touch the real one
+    forge trial_layers = []
+    each l in m["layers"] {
+      forge nl = {}
+      each k in l.labels() { nl[k] = l[k] }
+      when nl.holds("w") { nl["w"] = qu_clone(l["w"]) }
+      when nl.holds("b") { nl["b"] = qu_clone(l["b"]) }
+      trial_layers.shove(nl)
+    }
+    forge tm = qu_mold(trial_layers)
+    qu_reg_clear()
+    each c in tm["params"] { qu_reg_add(c) }
+    forge out = qu_forward(tm, Xb, 1)
+    forge loss = qu_mse(out, Yb)
+    when loss_kind == "ce" { loss = qu_ce(out, Yb) }
+    qu_zero_grad()
+    qu_backward(loss)
+    qu_opt_adam(lr, 0.9, 0.999, 0.00000001)
+    // measure post-step loss on the same batch
+    forge out2 = qu_forward(tm, Xb, 1)
+    forge loss2 = qu_mse(out2, Yb)
+    when loss_kind == "ce" { loss2 = qu_ce(out2, Yb) }
+    forge v = qu_get(loss2)
+    when v < best_loss { best_loss = v; best_lr = lr }
+  }
+  // restore real params (nothing was touched — clones only)
+  qu_reg_clear()
+  each p in m["params"] { qu_reg_add(p) }
+  return best_lr
+}
+
+// bench: raw matmul throughput in GFLOPS
+craft qu_bench(m, n, k, reps) {
+  forge us = __qc("q_bench_mm", [m, n, k, reps])
+  forge flops = 2.0 * m * n * k
+  forge gflops = flops / (us / 1000000.0) / 1000000000.0
+  return [us, gflops]
+}
+
+// report: one-line picture of the mold
+craft qu_report(m) {
+  forge parts = []
+  each l in m["layers"] {
+    when l["type"] == "dense" {
+      forge sh = qu_shape(l["w"])
+      parts.shove("dense " + str(sh[0]) + "x" + str(sh[1]))
+    }
+    else when l["type"] == "conv" {
+      forge sh = qu_shape(l["w"])
+      parts.shove("conv " + str(sh[0]) + "x" + str(sh[2]) + "x" + str(sh[3]))
+    }
+    else { parts.shove(l["type"]) }
+  }
+  return parts.weld(" -> ")
+}

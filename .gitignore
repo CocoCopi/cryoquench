@@ -1,0 +1,5 @@
+core/*.so
+*.o
+*.qt
+models/
+qdemo_model/
